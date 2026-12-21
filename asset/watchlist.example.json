@@ -1,7 +1,0 @@
-{
-  "example_user": {
-    "kind": "user",
-    "id": 123456789,
-    "access_hash": 0
-  }
-}
