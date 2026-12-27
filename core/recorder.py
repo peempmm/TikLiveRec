@@ -83,6 +83,30 @@ class Recorder:
             out = [(u, r.wall or r.started) for u, r in self.active.items()]
         return sorted(out)
 
+    def active_details(self) -> list[tuple[str, float, int, str]]:
+        """Return sorted (user, wall_start, current_bytes, title) for live UI cards."""
+        with self.mu:
+            snapshot = [
+                (u, r.wall or r.started, r.raw, r.title)
+                for u, r in self.active.items()
+            ]
+        return sorted(
+            (u, started, file_size(raw), title)
+            for u, started, raw, title in snapshot
+        )
+
+    def active_info(self, user: str) -> Optional[tuple[float, int, str]]:
+        """Return (wall_start, current_bytes, title) for one active recording."""
+        u = norm_user(user)
+        if u is None:
+            return None
+        with self.mu:
+            r = self.active.get(u)
+            if r is None:
+                return None
+            started, raw, title = r.wall or r.started, r.raw, r.title
+        return started, file_size(raw), title
+
     def cooling_down(self, user: str, seconds: float = 20.0) -> bool:
         u = norm_user(user)
         if u is None:

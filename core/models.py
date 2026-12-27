@@ -136,6 +136,7 @@ class CapInfo:
     size: int
     dur: float
     parts: int
+    title: str = ""
 
 
 @dataclass

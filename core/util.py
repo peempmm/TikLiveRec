@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import html
 import os
+import re
 from typing import Any, Iterable, Optional
 
 from .config import USER_RE
 from .log import LOG
+
+_TIKTOK_URL_USER_RE = re.compile(
+    r"(?:https?://)?(?:www\.|m\.)?tiktok\.com/@([A-Za-z0-9_.\-]{2,40})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
 
 
 def trim_at(s: str) -> str:
@@ -26,6 +32,35 @@ def norm_user(s: str) -> Optional[str]:
     if USER_RE.fullmatch(cleaned) is None:
         return None
     return cleaned
+
+
+def extract_username(token: str) -> Optional[str]:
+    """Extract and validate a TikTok username from @name, name, or a TikTok URL."""
+    if not isinstance(token, str):
+        return None
+    raw = token.strip().strip("<>()[]\"',;")
+    if not raw:
+        return None
+    m = _TIKTOK_URL_USER_RE.search(raw)
+    if m:
+        return norm_user(m.group(1))
+    return norm_user(raw)
+
+
+def extract_usernames(text: str) -> list[str]:
+    """Extract unique valid TikTok usernames from text (supports URLs & bulk lists)."""
+    if not isinstance(text, str):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[\s,;]+", text.strip()):
+        if not part:
+            continue
+        u = extract_username(part)
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
 
 
 def parse_command(text: str) -> tuple[str, str]:
@@ -86,19 +121,40 @@ def fmt_dur(dur: float) -> str:
     return f"{s}s"
 
 
+def progress_bar(pct: float, width: int = 10) -> str:
+    """Render a compact unicode progress bar (e.g. '▓▓▓▓░░░░░░')."""
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round(clamped / 100.0 * width))
+    return "▓" * filled + "░" * (width - filled)
+
+
 def part_limit(mb: int) -> int:
     return (mb << 20) if mb > 0 else (1900 << 20)
 
 
 def caption(user: str, size: int, dur: float, part: int, parts: int) -> str:
-    text = (
-        f"🎥 #{user} — Live Recording\n"
-        f"⏱ Time: {fmt_dur(dur)}\n"
-        f"📦 Size: {human_size(size)}"
-    )
+    meta = f"{fmt_dur(dur)}  ·  {human_size(size)}"
     if parts > 1:
-        text += f"\n📎 Part {part}/{parts}"
-    return text
+        meta += f"  ·  Part {part}/{parts}"
+    return f"@{user}\n{meta}\n#{user}"
+
+
+def caption_html(
+    user: str, size: int, dur: float, part: int, parts: int, title: str = ""
+) -> str:
+    u_esc = html.escape(user, quote=False)
+    meta = f"{fmt_dur(dur)}  ·  {human_size(size)}"
+    if parts > 1:
+        meta += f"  ·  Part {part}/{parts}"
+    lines = [f"<b>@{u_esc}</b>"]
+    if title.strip():
+        short_title = title.strip()
+        if len(short_title) > 90:
+            short_title = short_title[:89] + "…"
+        lines.append(f"<i>{html.escape(short_title, quote=False)}</i>")
+    lines.append(f"<blockquote>{meta}</blockquote>")
+    lines.append(f"#{u_esc}")
+    return "\n".join(lines)
 
 
 def sanitize_header(value: str) -> str:

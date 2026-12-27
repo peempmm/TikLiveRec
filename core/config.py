@@ -17,6 +17,7 @@ COOKIE_JSON = ASSET / "cookies.json"
 RECORDINGS = ASSET / "recordings"
 STATE = ASSET / "state"
 LOGS = ASSET / "logs"
+WEBAPP_DIR = ROOT / "webapp"
 
 LIVE_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -52,31 +53,51 @@ DELETE_AFTER_SEND = True
 USER_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_][A-Za-z0-9_.\-]{1,39}$")
 
 RESTRICTED_HINT = (
-    "TikTok requires login/cookies for this live (status_code 4003110). "
-    "Export fresh browser cookies to asset/cookies.json or asset/cookies.txt "
-    "(or pass --cookies)."
+    "This live requires a logged-in account (TikTok 4003110) — "
+    "please update cookies in asset/cookies.json or asset/cookies.txt"
 )
 
 HELP_TEXT = (
-    "📖 Commands\n"
-    "/rec @username — record a live stream right now\n"
-    "/stop @username — stop an active recording and send partial video\n"
-    "/snap [@username] [sec] — snapshot a live recording (optional last N seconds)\n"
-    "/watchlist — show monitored streamers\n"
-    "/addwatch @username — auto-record when this streamer goes live\n"
-    "/removewatch @username — remove from watchlist\n"
-    "/status — active recordings with live controls\n"
-    "/health — disk space, cookies, and bot diagnostics\n"
-    "/help — show this message"
+    "<b>Help</b>\n\n"
+    "<blockquote><b>Quickest way:</b> Send <code>@username</code> or paste a "
+    "TikTok link directly in chat. The bot will show action buttons immediately.</blockquote>\n\n"
+    "<b>Main commands</b>\n"
+    "• /menu — Open the main menu\n"
+    "• /status — Show active recordings with clip/stop buttons\n"
+    "• /watchlist — Manage your watchlist with buttons\n"
+    "• /rec <code>@user</code> — Record a live immediately\n"
+    "• /snap <code>@user [seconds]</code> — Capture a clip while recording\n"
+    "• /stop <code>@user</code> — Stop recording and send the file\n"
+    "• /addwatch <code>@user1 @user2</code> — Add to Watchlist (multiple allowed)\n"
+    "• /removewatch <code>@user</code> — Remove from Watchlist\n"
+    "• /health — Show disk space and system status"
 )
 
 ARG_PROMPTS: dict[str, str] = {
-    "rec": "Send the TikTok username to record (e.g. @username)",
-    "stop": "Send the TikTok username to stop recording",
-    "snap": "Send the TikTok username to snapshot (optional: @username 60)",
-    "watch": "Send the TikTok username to add to the watchlist (e.g. @username)",
-    "addwatch": "Send the TikTok username to add to the watchlist (e.g. @username)",
-    "removewatch": "Send the TikTok username to remove from the watchlist (e.g. @username)",
+    "rec": (
+        "<b>Record live now</b>\n"
+        "Send <code>@username</code> or paste a TikTok link."
+    ),
+    "stop": (
+        "<b>Stop recording</b>\n"
+        "Send the <code>@username</code> you want to stop."
+    ),
+    "snap": (
+        "<b>Capture while recording</b>\n"
+        "Send <code>@username</code> (or <code>@username 60</code> for the last 60 seconds)."
+    ),
+    "watch": (
+        "<b>Add to Watchlist</b>\n"
+        "Send <code>@username</code> or a TikTok link. <i>(You can send multiple at once)</i>"
+    ),
+    "addwatch": (
+        "<b>Add to Watchlist</b>\n"
+        "Send <code>@username</code> or a TikTok link. <i>(You can send multiple at once)</i>"
+    ),
+    "removewatch": (
+        "<b>Remove from Watchlist</b>\n"
+        "Send the <code>@username</code> to remove. <i>(You can send multiple at once)</i>"
+    ),
 }
 
 
@@ -106,3 +127,7 @@ class Settings:
     #   "off"      -> single fast remux without resolution-change splitting
     res_change_mode: str = "auto"
     upload_workers: int = 2
+    # Telegram Mini App (embedded aiohttp web server):
+    webapp_url: str = ""  # Public HTTPS URL (e.g. https://bot.example.com or Cloudflare Tunnel)
+    webapp_host: str = "127.0.0.1"
+    webapp_port: int = 8080

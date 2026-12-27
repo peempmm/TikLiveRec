@@ -21,7 +21,7 @@ from .media import (
     split_video,
 )
 from .models import CapInfo, OutItem, Peer, RecordDone
-from .util import caption, file_exists, file_size
+from .util import caption_html, file_exists, file_size, html_escape
 
 
 class TelegramUploader:
@@ -147,13 +147,13 @@ class TelegramUploader:
         )
 
     async def _send_file_with_retry(
-        self, ip: Any, media: Any, captions: Any
+        self, ip: Any, media: Any, captions: Any, parse_mode: Optional[str] = "html"
     ) -> None:
         last: Optional[BaseException] = None
         for attempt in range(3):
             try:
                 await self.client.send_file(
-                    ip, media, caption=captions, parse_mode=None
+                    ip, media, caption=captions, parse_mode=parse_mode
                 )
                 return
             except errors.FloodWaitError as fw:
@@ -192,8 +192,13 @@ class TelegramUploader:
                 )
                 if idx == first_vid_in_chunk:
                     p_no = item.part_index or 1
-                    cap = caption(
-                        info.user, info.size, info.dur, p_no, info.parts
+                    cap = caption_html(
+                        info.user,
+                        info.size,
+                        info.dur,
+                        p_no,
+                        info.parts,
+                        title=info.title,
                     )
                 else:
                     cap = ""
@@ -201,12 +206,20 @@ class TelegramUploader:
                 captions.append(cap)
 
             if len(media) == 1:
-                await self._send_file_with_retry(ip, media[0], captions[0])
+                await self._send_file_with_retry(
+                    ip, media[0], captions[0], parse_mode="html"
+                )
             else:
-                await self._send_file_with_retry(ip, media, captions)
+                await self._send_file_with_retry(
+                    ip, media, captions, parse_mode="html"
+                )
 
     async def send_single_video(
-        self, peer: Peer, path: str, text_caption: str
+        self,
+        peer: Peer,
+        path: str,
+        text_caption: str,
+        parse_mode: Optional[str] = "html",
     ) -> None:
         """Upload and send a single video with guaranteed thumbnail and true dims."""
         ip = peer.input_peer()
@@ -225,7 +238,9 @@ class TelegramUploader:
                 thumb=thumb_path,
             )
             media = self.media_for(item, uploaded, uploaded_thumb)
-            await self._send_file_with_retry(ip, media, text_caption)
+            await self._send_file_with_retry(
+                ip, media, text_caption, parse_mode=parse_mode
+            )
         finally:
             if thumb_path:
                 drop_local([thumb_path])
@@ -235,7 +250,7 @@ class TelegramUploader:
         done: RecordDone,
         max_part_bytes: int,
         delete_after_send: bool,
-        say: Callable[[Peer, str], Any],
+        say: Callable[..., Any],
     ) -> None:
         """Full post-recording pipeline: split, thumbnail, collage, upload, cleanup."""
         peer = done.peer
@@ -243,6 +258,7 @@ class TelegramUploader:
             LOG.warning("@%s: no delivery chat stored; run /addwatch again", done.user)
             return
 
+        u_esc = html_escape(done.user)
         existing_files = [
             f for f in done.files if file_exists(f) and file_size(f) > 0
         ]
@@ -255,7 +271,7 @@ class TelegramUploader:
             if done.error is not None and is_disk_full(-1, str(done.error)):
                 await say(
                     peer,
-                    f"⚠️ @{done.user} recording stopped because the disk is full",
+                    f"<b>[WARN] @{u_esc}</b> Recording stopped because the disk is full",
                 )
             drop_local(done.files)
             return
@@ -267,7 +283,7 @@ class TelegramUploader:
         ):
             await say(
                 peer,
-                f"⚠️ @{done.user} recording stopped because the disk is full — sending partial video",
+                f"<b>[WARN] @{u_esc}</b> Recording stopped because the disk is full — sending the captured partial video",
             )
 
         # Split any oversize files into Telegram-sized parts.
@@ -341,14 +357,17 @@ class TelegramUploader:
             size=total_size,
             dur=total_dur,
             parts=len(all_parts),
+            title=done.title,
         )
         try:
             await self.send_items(peer, items, cap_info)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("@%s: delivery failed: %s", done.user, exc)
-            await say(peer, f"❌ Upload failed for #{done.user}: {exc}")
-            # Always clean up derived temp files (thumbnails, collage, split parts)
-            # even on error so disk doesn't leak, while keeping source files.
+            await say(
+                peer,
+                f"<b>[ERR]</b> Failed to upload video <b>@{u_esc}</b>\n"
+                f"<blockquote>{html_escape(str(exc))}</blockquote>",
+            )
             drop_local([*thumbs, preview, *created_parts])
             return
 
