@@ -1,0 +1,10 @@
+{
+  "token": "YOUR_TELEGRAM_BOT_TOKEN",
+  "api_id": 12345678,
+  "api_hash": "YOUR_TELEGRAM_API_HASH",
+  "allow": [123456789],
+  "poll_interval": 180,
+  "part_mb": 1900,
+  "res_change_mode": "auto",
+  "delete_after_send": true
+}

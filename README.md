@@ -1,108 +1,65 @@
-# TikLiveRec
+# TikLiveRec v6 — TikTok Live Recorder Bot
 
-A Python Telegram bot that watches TikTok users, records their live streams,
-and delivers the finished videos to Telegram.
+บอท Telegram (Python + Telethon MTProto + ffmpeg) สำหรับอัด TikTok Live อัตโนมัติ รองรับอัปโหลดไฟล์ใหญ่เกิน 50 MB (สูงสุด ~2 GB ต่อพาร์ท)
 
-## Features
+## ไฮไลต์ที่ปรับปรุงใน v6
 
-- Watch a list of TikTok users and automatically record when they go live
-- Record manually with `/rec @username`
-- Split long recordings into Telegram-friendly parts and generate a preview collage
-- Send recordings as streaming MP4 videos with captions
-- Snapshot an in-progress recording with `/snap`
-- Delete local recordings after successful delivery
+- **แก้ปัญหาบางคนอัดไม่ได้ / ขึ้น error**
+  - ใช้ `streamData` ที่ได้จาก API เช็คไลฟ์ทันที (ลดการยิงซ้ำ & ลดโอกาสโดน 403/429)
+  - ไม่ยิง scrape หน้า HTML ซ้ำสำหรับคนที่ออฟไลน์อยู่แล้ว
+  - รองรับหลาย stream candidate แบบเรียงลำดับ (H.264 HLS → H.264 FLV → HEVC HLS → HEVC FLV → legacy pull URLs) และสลับ fallback อัตโนมัติทันทีถ้า stream แรกเปิดไม่ได้
+  - ส่ง `Cookie` / `Referer` / `Origin` + `-rw_timeout 15s` เข้า `ffmpeg` และอัปเดต cookie ที่ TikTok หมุนใหม่ให้ตลอด
+  - Parse JSON (`SIGI_STATE` / `__UNIVERSAL_DATA_FOR_REHYDRATION__`) จากหน้า `/@user/live` แทน regex ล้วน
+- **แก้ปัญหาวิดีโอไม่มี Thumbnail ใน Telegram**
+  - สร้างภาพ JPEG thumbnail (`<= 320px`, `<= 195 KB`) ให้วิดีโอทุกพาร์ทอัตโนมัติ และแนบ `thumb=` ไปกับ `InputMediaUploadedDocument` ทุกครั้ง
+  - ใส่ `-movflags +faststart` และ `-tag:v hvc1` (สำหรับ HEVC) ทั้งตอน remux และตอน `split_video`
+- **แก้ปัญหาขนาด/สัดส่วนวิดีโอไม่เท่าไลฟ์จริงบางช่วง**
+  - Pin HLS master playlist ไปที่ media variant คุณภาพสูงสุด 1 ตัว (กัน ABR ลดความละเอียดกลางไลฟ์)
+  - ตรวจจับการเปลี่ยนความละเอียด/สัดส่วนกลางไลฟ์ (เช่น ช่วง PK Battle / Co-host / หมุนจอ) ด้วย keyframe scan:
+    - โหมด `auto` (ค่าเริ่มต้น): แยกพาร์ทตรงจุดเปลี่ยนสัดส่วนแบบไม่เสียคุณภาพ (`-c copy`) เพื่อให้แต่ละพาร์ทมีสัดส่วนตรงกับไลฟ์จริง 100% (หากสัดส่วนกระพริบถี่เกิน 6 ช่วง จะสลับไป re-encode แบบ letterbox/pillarbox อัตโนมัติ)
+    - โหมด `reencode`: รวมเป็นไฟล์เดียวโดยใส่ขอบดำรักษาสัดส่วนจริงทุกเฟรม
+  - อ่านค่า SAR และ `rotation` จริงก่อนส่ง `w, h` ให้ Telegram
+- **ความปลอดภัย & UX**
+  - ปิดสิทธิ์แบบ fail-closed โดยค่าเริ่มต้น (ตั้งค่า `"allow": [YOUR_TELEGRAM_ID]` ใน `asset/config.json`)
+  - ป้องกัน path traversal (`..`), รวม username เป็นตัวพิมพ์เล็กทั้งหมด
+  - `/status` มีปุ่ม `📸 Snap` และ `⏹ Stop` (กดซ้ำยืนยัน), `/snap @user 60` สำหรับตัดเฉพาะ 60 วินาทีล่าสุด, `/health` ดูพื้นที่ดิสก์และสถานะ cookie
+  - ปิดบอทแบบ graceful: หยุดอัด → finalize → ส่งวิดีโอที่ค้างก่อนปิด + กู้คืนไฟล์ค้างอัตโนมัติเมื่อเปิดใหม่
 
-## Requirements
-
-- Python 3.10+
-- `ffmpeg` and `ffprobe` available on `PATH`
-- Telegram bot token (from [@BotFather](https://t.me/BotFather))
-- Telegram API ID and API hash (from [my.telegram.org](https://my.telegram.org))
-- Optional TikTok cookies for login-restricted live streams
-
-## Installation
+## ติดตั้ง & ใช้งาน
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
+cp asset/config.example.json asset/config.json
+# แก้ไข asset/config.json ใส่ token, api_id, api_hash และ allow (Telegram user ID ของคุณ)
 ```
 
-## Configuration
+ต้องมี `ffmpeg` และ `ffprobe` ใน `PATH`
 
-Edit the example files in `asset/` and fill in your own values:
-
-- `asset/config.json` — Telegram credentials
-- `asset/watchlist.json` — watched users and delivery chats
-- `asset/cookies.json` — TikTok cookies
-
-### `asset/config.json`
-
-```json
-{
-  "token": "YOUR_TELEGRAM_BOT_TOKEN",
-  "api_id": 123456,
-  "api_hash": "YOUR_TELEGRAM_API_HASH"
-}
-```
-
-You can also provide credentials through environment variables:
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`.
-
-### `asset/watchlist.json`
-
-Maps TikTok usernames to the Telegram chat that receives the recording.
-The bot manages this file via `/addwatch` and `/removewatch`.
-
-### `asset/cookies.json`
-
-Optional TikTok cookies for lives that require login. Supported formats:
-
-- JSON object: `{"sessionid": "...", "msToken": "..."}`
-- JSON array export: `[{"name": "sessionid", "value": "..."}]`
-- Netscape cookie jar (`asset/cookies.txt`)
-- A raw `Cookie` header string
-
-You can also set `TIKTOK_COOKIES` to a cookie file path or header string.
-
-## Run
+### รันบอท
 
 ```bash
 .venv/bin/python main.py
+# หรือรันพื้นหลังด้วย flock กันรันซ้อน:
+./run_bg.sh
 ```
 
-Optional flags: `-cookies PATH`, `-interval SECONDS`, `-partmb MB`,
-`-dir RECORDINGS_DIR`, `-state WATCHLIST_FILE`, `-allow USER_ID`.
+### คำสั่งบอท
 
-## Telegram Commands
+| คำสั่ง | ความหมาย |
+|---|---|
+| `/rec @username` | อัดไลฟ์ทันที |
+| `/stop @username` | หยุดอัดและส่งส่วนที่อัดได้ |
+| `/snap [@username] [sec]` | แคปวิดีโอระหว่างอัด (ใส่ตัวเลขวินาทีท้ายได้ เช่น `/snap @user 60`) |
+| `/watchlist` | แสดงรายชื่อที่ติดตาม |
+| `/addwatch @username` | เพิ่มเข้า watchlist อัดอัตโนมัติ |
+| `/removewatch @username` | ลบออกจาก watchlist |
+| `/status` | ดูไลฟ์ที่กำลังอัดพร้อมปุ่มควบคุม |
+| `/health` | ดูพื้นที่ดิสก์, สถานะ cookie และค่า config |
+| `/help` | แสดงคำสั่งทั้งหมด |
 
-| Command | Description |
-| --- | --- |
-| `/rec @username` | Record the current live |
-| `/stop @username` | Stop recording |
-| `/snap` or `/snap @username` | Send a snapshot of a recording in progress |
-| `/watchlist` | Show watched users |
-| `/addwatch @username` | Add a user to the watchlist |
-| `/removewatch @username` | Remove a user from the watchlist |
-| `/status` | Show users currently recording |
-| `/help` | Show all commands |
+### รันชุดทดสอบ
 
-## Runtime Files
-
-Everything the bot creates at runtime lives under `asset/`:
-
-- `asset/config.json` — Telegram credentials
-- `asset/watchlist.json` — watchlist and delivery chats
-- `asset/cookies.json` / `asset/cookies.txt` — TikTok cookies
-- `asset/recordings/` — temporary/in-progress recordings
-- `asset/state/` — Telethon session files
-- `asset/logs/` — log output
-
-The files in this repository contain placeholder values only. Never commit
-your real tokens, cookies, or session files.
-
-## Notes
-
-- Local files are deleted after successful Telegram delivery. Set
-  `DELETE_AFTER_SEND = False` in `core/config.py` to keep them.
-- Recording and remuxing need free disk space. If space runs low, finalizing
-  a recording may be skipped and the raw stream sent instead.
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```

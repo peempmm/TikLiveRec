@@ -1,11 +1,15 @@
-.venv/
-__pycache__/
-*.pyc
+# Secrets & runtime state — NEVER commit these!
 asset/config.json
 asset/cookies.txt
+asset/cookies.json
 asset/watchlist.json
+asset/state/
 asset/recordings/
 asset/logs/
-asset/state/
-asset/cookies.json
-core/run_bg.sh
+
+# Python / virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
