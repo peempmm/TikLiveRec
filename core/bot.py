@@ -1,4 +1,4 @@
-"""Telegram bot application, clean interactive UX, Mini App wiring, and CLI entry point."""
+"""Telegram bot application — clean /menu-driven UI and CLI entry point."""
 
 from __future__ import annotations
 
@@ -37,9 +37,7 @@ from .ui import (
     render_not_live,
     render_prompt,
     render_recording_started,
-    render_snap_picker,
     render_status,
-    render_stop_picker,
     render_user_card,
     render_watchlist,
     user_link,
@@ -73,7 +71,6 @@ class App:
         allow_all: bool = False,
         max_part: int = 1900 << 20,
         delete_after_send: bool = DELETE_AFTER_SEND,
-        webapp_url: str = "",
     ) -> None:
         self.client = client
         self.tiktok = tiktok
@@ -84,17 +81,11 @@ class App:
         self.allow_all = allow_all
         self.max_part = max_part
         self.delete_after_send = delete_after_send
-        self.webapp_url = webapp_url.strip()
         self.mu = threading.Lock()
         # Per-sender pending prompt state so group chats never collide.
         self.pending: dict[tuple[str, int, int], tuple[str, float]] = {}
         self.confirms: dict[tuple[int, str], float] = {}
-        self.peers_by_uid: dict[int, Peer] = {}
         self.background: set[asyncio.Task[object]] = set()
-        # Hydrate known user peers from existing watchlist so Mini App works right away.
-        for _u, p in self.watch.items():
-            if p.kind == "user" and p.input_peer() is not None:
-                self.peers_by_uid[p.id] = p
 
     # -- registration & access control -----------------------------------------
 
@@ -128,32 +119,6 @@ class App:
             return False
         return sender_id is not None and sender_id in self.allow
 
-    def remember_peer(self, peer: Peer) -> None:
-        if peer.kind == "user" and peer.input_peer() is not None:
-            with self.mu:
-                self.peers_by_uid[peer.id] = peer
-
-    async def resolve_user_peer(self, user_id: int) -> Optional[Peer]:
-        """Resolve a Telegram Peer for a Mini App user_id (cached or via Telethon)."""
-        with self.mu:
-            cached = self.peers_by_uid.get(user_id)
-        if cached is not None and cached.input_peer() is not None:
-            return cached
-        for _u, p in self.watch.items():
-            if p.kind == "user" and p.id == user_id and p.input_peer() is not None:
-                self.remember_peer(p)
-                return p
-        if self.client is not None:
-            try:
-                entity = await self.client.get_entity(user_id)
-                peer = peer_from_entity(entity)
-                if peer.input_peer() is not None:
-                    self.remember_peer(peer)
-                    return peer
-            except Exception as exc:  # noqa: BLE001
-                LOG.debug("resolve_user_peer(%s) failed: %s", user_id, exc)
-        return None
-
     @staticmethod
     def peer_from_input(ip: Any) -> Peer:
         if isinstance(ip, types.InputPeerUser):
@@ -171,15 +136,12 @@ class App:
             chat = None
         peer = peer_from_entity(chat)
         if peer.input_peer() is not None:
-            self.remember_peer(peer)
             return peer
         try:
             sender = await event.get_input_sender()
         except Exception:  # noqa: BLE001
             return Peer("", 0, 0)
-        p = self.peer_from_input(sender)
-        self.remember_peer(p)
-        return p
+        return self.peer_from_input(sender)
 
     async def say(
         self,
@@ -309,14 +271,13 @@ class App:
         peer = peer_from_entity(chat)
         if peer.input_peer() is None:
             return
-        self.remember_peer(peer)
 
         if not text.startswith("/"):
             cmd = self.take_pending(peer, sender_id)
             if cmd:
                 self.spawn(self.handle_arg(peer, cmd, text))
                 return
-            # Smart direct input: paste @username or a TikTok URL directly!
+            # Direct shortcut: send @username or TikTok URL in chat without commands.
             if text.startswith("@") or "tiktok.com/" in text.lower():
                 users = extract_usernames(text)
                 if len(users) == 1:
@@ -328,47 +289,16 @@ class App:
         self.clear_pending(peer, sender_id)
         self.spawn(self.handle(peer, sender_id, text))
 
-    async def handle(self, peer: Peer, sender_id: int, text: str) -> None:
-        cmd, arg = parse_command(text)
-        if cmd in ("/start", "/menu"):
+    async def handle(self, peer: Peer, _sender_id: int, text: str) -> None:
+        cmd, _arg = parse_command(text)
+        if cmd in ("/menu", "/start"):
             await self.cmd_menu(peer)
-        elif cmd == "/help":
-            await self.cmd_help(peer)
-        elif cmd == "/rec":
-            if not arg:
-                await self.ask_arg(peer, sender_id, "rec")
-            else:
-                await self.cmd_rec(peer, arg)
-        elif cmd in ("/watch", "/addwatch"):
-            if not arg:
-                await self.ask_arg(peer, sender_id, "addwatch")
-            else:
-                await self.cmd_watch(peer, arg)
-        elif cmd == "/removewatch":
-            if not arg:
-                # No typing needed — open interactive Watchlist directly!
-                await self.cmd_watchlist(peer, page=0)
-            else:
-                await self.cmd_removewatch(peer, arg)
-        elif cmd == "/stop":
-            if not arg:
-                await self.cmd_stop_picker(peer)
-            else:
-                await self.cmd_stop(peer, arg)
-        elif cmd == "/snap":
-            await self.cmd_snap(peer, arg)
-        elif cmd == "/watchlist":
-            await self.cmd_watchlist(peer, page=0)
-        elif cmd == "/status":
-            await self.cmd_status(peer)
-        elif cmd == "/health":
-            await self.cmd_health(peer)
-        else:
-            await self.say(
-                peer,
-                "Unknown command — press /menu to open the main menu",
-                buttons=[[Button.inline("Open main menu", data=b"m")]],
-            )
+            return
+        await self.say(
+            peer,
+            "Use /menu to open the control menu",
+            buttons=[[Button.inline("Open menu", data=b"m")]],
+        )
 
     async def ask_arg(
         self, peer: Peer, sender_id: int, cmd: str, edit: Optional[Any] = None
@@ -380,14 +310,8 @@ class App:
     async def handle_arg(self, peer: Peer, cmd: str, arg: str) -> None:
         if cmd == "rec":
             await self.cmd_rec(peer, arg)
-        elif cmd in ("watch", "addwatch"):
+        elif cmd == "addwatch":
             await self.cmd_watch(peer, arg)
-        elif cmd == "removewatch":
-            await self.cmd_removewatch(peer, arg)
-        elif cmd == "stop":
-            await self.cmd_stop(peer, arg)
-        elif cmd == "snap":
-            await self.cmd_snap(peer, arg)
 
     # -- clean interactive views -----------------------------------------------
 
@@ -397,7 +321,6 @@ class App:
             active_count=len(self.rec.active_users()),
             watch_count=len(self.watch.list()),
             free_bytes=free,
-            webapp_url=self.webapp_url,
         )
         await self.send_markup(peer, text, buttons=buttons, edit=edit)
 
@@ -454,26 +377,12 @@ class App:
         )
         await self.send_markup(peer, text, buttons=buttons, edit=edit)
 
-    async def cmd_stop_picker(
-        self, peer: Peer, edit: Optional[Any] = None
-    ) -> None:
-        text, buttons = render_stop_picker(self.rec.active_details(), time.time())
-        await self.send_markup(peer, text, buttons=buttons, edit=edit)
-
-    # -- core recording / watchlist actions (reused by both Bot & Mini App!) ---
+    # -- core recording / watchlist / snapshot actions -------------------------
 
     async def start_recording_for(
         self, peer: Peer, raw_user: str
     ) -> tuple[str, str, str]:
-        """Attempt to check & start recording a streamer.
-
-        Returns (status_code, normalized_user, detail_or_title):
-          - "started"   -> detail is stream title
-          - "busy"      -> already recording
-          - "not_found" -> TikTok account does not exist
-          - "offline"   -> not currently live
-          - "error"     -> human-friendly error message
-        """
+        """Check live status and start recording a streamer."""
         user = extract_username(raw_user)
         if user is None:
             return "error", "", "Invalid TikTok username"
@@ -519,7 +428,7 @@ class App:
         if user is None:
             await self.say(
                 peer,
-                "Invalid format — send <code>/rec @username</code> or paste a TikTok link",
+                "Invalid format — send <code>@username</code> or paste a TikTok link",
             )
             return
 
@@ -558,7 +467,10 @@ class App:
                 f"<blockquote>{html_escape(detail)}</blockquote>",
                 buttons=[
                     [
-                        Button.inline("↻ Try again", data=f"rec:{norm_u or user}".encode()[:64]),
+                        Button.inline(
+                            "↻ Try again",
+                            data=f"rec:{norm_u or user}".encode()[:64],
+                        ),
                         Button.inline("Menu", data=b"m"),
                     ]
                 ],
@@ -596,72 +508,13 @@ class App:
                 f"Added <b>{len(added)}</b> channel(s) to Watchlist\n"
                 f"<blockquote>{tags}{more}</blockquote>"
             )
-            buttons = [[Button.inline("Open Watchlist", data=b"wl:0"), Button.inline("Menu", data=b"m")]]
+            buttons = [
+                [
+                    Button.inline("Open Watchlist", data=b"wl:0"),
+                    Button.inline("Menu", data=b"m"),
+                ]
+            ]
         await self.say(peer, text, buttons=buttons)
-
-    async def cmd_removewatch(self, peer: Peer, arg: str) -> None:
-        users = extract_usernames(arg)
-        if not users:
-            await self.cmd_watchlist(peer, page=0)
-            return
-        removed = [u for u in users if self.watch.remove(u)]
-        if not removed:
-            await self.say(
-                peer,
-                "No matching channels in Watchlist",
-                buttons=[[Button.inline("View Watchlist", data=b"wl:0")]],
-            )
-            return
-        if len(removed) == 1:
-            text = f"Removed <b>@{html_escape(removed[0])}</b> from Watchlist"
-        else:
-            tags = "  ".join(f"<code>@{html_escape(u)}</code>" for u in removed[:15])
-            text = (
-                f"Removed <b>{len(removed)}</b> channel(s) from Watchlist\n"
-                f"<blockquote>{tags}</blockquote>"
-            )
-        await self.say(
-            peer,
-            text,
-            buttons=[[Button.inline("Watchlist", data=b"wl:0"), Button.inline("Menu", data=b"m")]],
-        )
-
-    async def cmd_stop(self, peer: Peer, arg: str) -> None:
-        first_token = arg.split()[0] if arg.strip() else ""
-        user = extract_username(first_token)
-        if user is None:
-            await self.cmd_stop_picker(peer)
-            return
-        if not self.rec.stop(user):
-            await self.say(
-                peer,
-                f"<b>@{html_escape(user)}</b> is not recording",
-                buttons=[[Button.inline("View status", data=b"st")]],
-            )
-            return
-        await self.say(
-            peer,
-            f"Stopping recording for <b>@{html_escape(user)}</b> — the captured part will be sent shortly.",
-        )
-
-    async def cmd_snap(
-        self, peer: Peer, arg: str, edit: Optional[Any] = None
-    ) -> None:
-        tokens = arg.strip().split()
-        if not tokens:
-            text, buttons = render_snap_picker(self.rec.active_details(), time.time())
-            await self.send_markup(peer, text, buttons=buttons, edit=edit)
-            return
-
-        user = extract_username(tokens[0])
-        if user is None:
-            await self.say(
-                peer,
-                "Format: <code>/snap @username [seconds]</code>",
-            )
-            return
-        tail_sec = max(0, safe_int(tokens[1], 0)) if len(tokens) > 1 else 0
-        await self.send_snap(peer, user, tail_seconds=tail_sec)
 
     async def send_snap(
         self, peer: Peer, user: str, tail_seconds: int = 0
@@ -686,7 +539,9 @@ class App:
                 self.rec.snapshot, user, tail_seconds
             )
         except RuntimeError as exc:
-            await _fail(f"<b>[ERR]</b> Failed to capture <b>@{html_escape(user)}</b>: {html_escape(str(exc))}")
+            await _fail(
+                f"<b>[ERR]</b> Failed to capture <b>@{html_escape(user)}</b>: {html_escape(str(exc))}"
+            )
             return
 
         if snap is None:
@@ -784,10 +639,6 @@ class App:
             await event.answer()
             await self.cmd_help(peer, edit=event)
             return
-        if action == "sp":
-            await event.answer()
-            await self.cmd_snap(peer, "", edit=event)
-            return
         if action == "wl":
             page = max(0, safe_int(parts[1] if len(parts) > 1 else "0", 0))
             await event.answer()
@@ -855,7 +706,10 @@ class App:
             now = time.monotonic()
             with self.mu:
                 self._prune_maps_locked(now)
-                first = key not in self.confirms or now - self.confirms[key] > _CONFIRM_TTL_SEC
+                first = (
+                    key not in self.confirms
+                    or now - self.confirms[key] > _CONFIRM_TTL_SEC
+                )
                 if first:
                     self.confirms[key] = now
                 else:
@@ -884,44 +738,32 @@ class App:
         await event.answer()
 
     async def set_commands(self) -> None:
+        """Register ONLY /menu as the bot command and reset any Mini App menu button."""
         try:
             await self.client(
                 functions.bots.SetBotCommandsRequest(
                     scope=types.BotCommandScopeDefault(),
                     lang_code="",
                     commands=[
-                        types.BotCommand("menu", "Main menu"),
-                        types.BotCommand("status", "Active recordings"),
-                        types.BotCommand("watchlist", "Manage Watchlist"),
-                        types.BotCommand("rec", "Record live now"),
-                        types.BotCommand("snap", "Capture while recording"),
-                        types.BotCommand("stop", "Stop recording"),
-                        types.BotCommand("addwatch", "Add to Watchlist"),
-                        types.BotCommand("removewatch", "Remove from Watchlist"),
-                        types.BotCommand("health", "System status & disk space"),
-                        types.BotCommand("help", "How to use"),
+                        types.BotCommand("menu", "Open control menu"),
                     ],
                 )
             )
         except Exception as exc:  # noqa: BLE001
             LOG.warning("set bot commands: %s", exc)
 
-        # Configure the persistent Telegram Menu Button when Mini App HTTPS URL is set!
-        if self.webapp_url.startswith("https://") and hasattr(
-            functions.bots, "SetBotMenuButtonRequest"
+        if hasattr(functions.bots, "SetBotMenuButtonRequest") and hasattr(
+            types, "BotMenuButtonCommands"
         ):
             try:
                 await self.client(
                     functions.bots.SetBotMenuButtonRequest(
                         user_id=types.InputUserEmpty(),
-                        button=types.BotMenuButton(
-                            text="Open App", url=self.webapp_url
-                        ),
+                        button=types.BotMenuButtonCommands(),
                     )
                 )
-                LOG.info("Telegram Mini App menu button configured: %s", self.webapp_url)
             except Exception as exc:  # noqa: BLE001
-                LOG.warning("set bot menu button failed: %s", exc)
+                LOG.debug("reset bot menu button: %s", exc)
 
     # -- supervised background loops -------------------------------------------
 
@@ -1028,7 +870,7 @@ def env_or(key: str, fallback: str) -> str:
 
 
 def parse_args(cfg: dict[str, Any], argv: Optional[list[str]] = None) -> Settings:
-    p = argparse.ArgumentParser(description="TikLiveRec v6 — TikTok Live Recorder Bot + Mini App")
+    p = argparse.ArgumentParser(description="TikLiveRec v6 — TikTok Live Recorder Bot")
     p.add_argument(
         "-token", "--token",
         default=env_or("TELEGRAM_BOT_TOKEN", str(cfg.get("token") or "")),
@@ -1078,22 +920,6 @@ def parse_args(cfg: dict[str, Any], argv: Optional[list[str]] = None) -> Setting
         default=not bool(cfg.get("delete_after_send", DELETE_AFTER_SEND)),
         help="Keep recorded files on disk after sending to Telegram",
     )
-    p.add_argument(
-        "--webapp-url",
-        default=env_or("WEBAPP_URL", str(cfg.get("webapp_url") or "")),
-        help="Public HTTPS URL of the embedded Telegram Mini App",
-    )
-    p.add_argument(
-        "--webapp-host",
-        default=env_or("WEBAPP_HOST", str(cfg.get("webapp_host") or "127.0.0.1")),
-        help="Bind host for the Mini App web server (default: 127.0.0.1)",
-    )
-    p.add_argument(
-        "--webapp-port",
-        type=int,
-        default=safe_int(env_or("WEBAPP_PORT", str(cfg.get("webapp_port") or "8080")), 8080),
-        help="Bind port for the Mini App web server (0 to disable, default: 8080)",
-    )
     ns = p.parse_args(argv)
 
     allow = allow_set(ns.allow) if ns.allow else allow_set(cfg.get("allow"))
@@ -1113,9 +939,6 @@ def parse_args(cfg: dict[str, Any], argv: Optional[list[str]] = None) -> Setting
         max_part_bytes=part_limit(ns.partmb),
         delete_after_send=not ns.keep_files,
         res_change_mode=ns.res_mode,
-        webapp_url=ns.webapp_url.strip().rstrip("/"),
-        webapp_host=ns.webapp_host.strip() or "127.0.0.1",
-        webapp_port=max(0, ns.webapp_port),
     )
 
 
@@ -1159,7 +982,6 @@ async def run(settings: Settings) -> None:
         allow_all=settings.allow_all,
         max_part=settings.max_part_bytes,
         delete_after_send=settings.delete_after_send,
-        webapp_url=settings.webapp_url,
     )
     app.register()
 
@@ -1180,28 +1002,6 @@ async def run(settings: Settings) -> None:
         settings.res_change_mode,
     )
     await app.set_commands()
-
-    # Start embedded Telegram Mini App server (if port > 0).
-    webapp_server = None
-    if settings.webapp_port > 0:
-        from .webapp import MiniAppServer
-
-        webapp_server = MiniAppServer(
-            app=app,
-            bot_token=settings.token,
-            host=settings.webapp_host,
-            port=settings.webapp_port,
-        )
-        try:
-            await webapp_server.start()
-        except OSError as exc:
-            LOG.warning(
-                "Mini App server could not bind %s:%d (%s) — continuing bot-only",
-                settings.webapp_host,
-                settings.webapp_port,
-                exc,
-            )
-            webapp_server = None
 
     recovered = await asyncio.to_thread(
         recorder.recover_stale, timedelta(minutes=2), watch
@@ -1234,9 +1034,6 @@ async def run(settings: Settings) -> None:
         )
     finally:
         LOG.info("shutting down gracefully...")
-        if webapp_server is not None:
-            await webapp_server.stop()
-
         poll_task.cancel()
         tg_task.cancel()
         stop_task.cancel()

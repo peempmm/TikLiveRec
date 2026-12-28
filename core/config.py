@@ -17,7 +17,6 @@ COOKIE_JSON = ASSET / "cookies.json"
 RECORDINGS = ASSET / "recordings"
 STATE = ASSET / "state"
 LOGS = ASSET / "logs"
-WEBAPP_DIR = ROOT / "webapp"
 
 LIVE_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -58,19 +57,17 @@ RESTRICTED_HINT = (
 )
 
 HELP_TEXT = (
-    "<b>Help</b>\n\n"
-    "<blockquote><b>Quickest way:</b> Send <code>@username</code> or paste a "
-    "TikTok link directly in chat. The bot will show action buttons immediately.</blockquote>\n\n"
-    "<b>Main commands</b>\n"
-    "• /menu — Open the main menu\n"
-    "• /status — Show active recordings with clip/stop buttons\n"
-    "• /watchlist — Manage your watchlist with buttons\n"
-    "• /rec <code>@user</code> — Record a live immediately\n"
-    "• /snap <code>@user [seconds]</code> — Capture a clip while recording\n"
-    "• /stop <code>@user</code> — Stop recording and send the file\n"
-    "• /addwatch <code>@user1 @user2</code> — Add to Watchlist (multiple allowed)\n"
-    "• /removewatch <code>@user</code> — Remove from Watchlist\n"
-    "• /health — Show disk space and system status"
+    "<b>How to use</b>\n\n"
+    "<blockquote>Send /menu to open the main menu and control everything with buttons</blockquote>\n\n"
+    "<b>Chat shortcuts</b>\n"
+    "• Send <code>@username</code> or paste a TikTok link directly in chat to record, clip, or manage a channel\n"
+    "• Send multiple names at once (separated by spaces or new lines) to add them to Watchlist together\n\n"
+    "<b>Main menu (/menu)</b>\n"
+    "• <b>Recording status</b> — view active recordings, clip 60s / full clip, or stop recording\n"
+    "• <b>Watchlist</b> — view and manage followed channels with pages\n"
+    "• <b>Record live now</b> — start recording a live immediately\n"
+    "• <b>+ Add Watchlist</b> — add channels for automatic recording\n"
+    "• <b>System status</b> — check disk space and cookie status"
 )
 
 ARG_PROMPTS: dict[str, str] = {
@@ -78,25 +75,9 @@ ARG_PROMPTS: dict[str, str] = {
         "<b>Record live now</b>\n"
         "Send <code>@username</code> or paste a TikTok link."
     ),
-    "stop": (
-        "<b>Stop recording</b>\n"
-        "Send the <code>@username</code> you want to stop."
-    ),
-    "snap": (
-        "<b>Capture while recording</b>\n"
-        "Send <code>@username</code> (or <code>@username 60</code> for the last 60 seconds)."
-    ),
-    "watch": (
-        "<b>Add to Watchlist</b>\n"
-        "Send <code>@username</code> or a TikTok link. <i>(You can send multiple at once)</i>"
-    ),
     "addwatch": (
         "<b>Add to Watchlist</b>\n"
         "Send <code>@username</code> or a TikTok link. <i>(You can send multiple at once)</i>"
-    ),
-    "removewatch": (
-        "<b>Remove from Watchlist</b>\n"
-        "Send the <code>@username</code> to remove. <i>(You can send multiple at once)</i>"
     ),
 }
 
@@ -127,7 +108,3 @@ class Settings:
     #   "off"      -> single fast remux without resolution-change splitting
     res_change_mode: str = "auto"
     upload_workers: int = 2
-    # Telegram Mini App (embedded aiohttp web server):
-    webapp_url: str = ""  # Public HTTPS URL (e.g. https://bot.example.com or Cloudflare Tunnel)
-    webapp_host: str = "127.0.0.1"
-    webapp_port: int = 8080

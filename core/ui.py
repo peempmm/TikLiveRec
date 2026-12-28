@@ -34,28 +34,6 @@ def _truncate_title(title: str, limit: int = 80) -> str:
     return html_escape(t)
 
 
-def webapp_button(text: str, url: str) -> Any:
-    """Build a Telegram Mini App inline button compatible with Telethon 1.36–1.46+."""
-    from telethon import types
-
-    if hasattr(types, "KeyboardInlineButton") and hasattr(
-        types, "InlineButtonTypeWebView"
-    ):
-        style = (
-            types.KeyboardButtonStyle(bg_primary=True)
-            if hasattr(types, "KeyboardButtonStyle")
-            else None
-        )
-        return types.KeyboardInlineButton(
-            text=text,
-            type=types.InlineButtonTypeWebView(url=url),
-            style=style,
-        )
-    if hasattr(types, "KeyboardButtonWebView"):
-        return types.KeyboardButtonWebView(text=text, url=url)
-    return Button.url(text, url)
-
-
 # ---------------------------------------------------------------------------
 # Main Dashboard / Menu
 # ---------------------------------------------------------------------------
@@ -65,7 +43,6 @@ def render_menu(
     active_count: int,
     watch_count: int,
     free_bytes: Optional[int],
-    webapp_url: str = "",
 ) -> tuple[str, list[list[Any]]]:
     live_line = (
         f"[REC] Recording: <b>{active_count}</b> channel(s)"
@@ -84,25 +61,20 @@ def render_menu(
         f"● Recording ({active_count})" if active_count > 0 else "Recording status"
     )
     wl_label = f"Watchlist ({watch_count})" if watch_count > 0 else "Watchlist"
-    buttons: list[list[Any]] = []
-    if webapp_url.strip().startswith("https://"):
-        buttons.append([webapp_button("Open Mini App", webapp_url.strip())])
-    buttons.extend(
+    buttons: list[list[Any]] = [
         [
-            [
-                Button.inline(status_label, data=_cb("st")),
-                Button.inline(wl_label, data=_cb("wl:0")),
-            ],
-            [
-                Button.inline("Record live now", data=_cb("ask:rec")),
-                Button.inline("+ Add Watchlist", data=_cb("ask:aw")),
-            ],
-            [
-                Button.inline("System status", data=_cb("hl")),
-                Button.inline("How to use", data=_cb("hp")),
-            ],
-        ]
-    )
+            Button.inline(status_label, data=_cb("st")),
+            Button.inline(wl_label, data=_cb("wl:0")),
+        ],
+        [
+            Button.inline("Record live now", data=_cb("ask:rec")),
+            Button.inline("+ Add Watchlist", data=_cb("ask:aw")),
+        ],
+        [
+            Button.inline("System status", data=_cb("hl")),
+            Button.inline("How to use", data=_cb("hp")),
+        ],
+    ]
     return text, buttons
 
 
@@ -328,75 +300,6 @@ def render_user_card(
                 Button.inline("Menu", data=_cb("m")),
             ]
         )
-    return text, buttons
-
-
-# ---------------------------------------------------------------------------
-# Snap & Stop Pickers
-# ---------------------------------------------------------------------------
-
-
-def render_snap_picker(
-    active_details: Sequence[tuple[str, float, int, str]],
-    now: float,
-) -> tuple[str, list[list[Any]]]:
-    if not active_details:
-        text = (
-            "<b>Snapshot</b>\n"
-            "<blockquote>No active recordings right now</blockquote>"
-        )
-        return text, [[Button.inline("Menu", data=_cb("m"))]]
-
-    lines = [
-        f"• {user_link(u)} — <code>{fmt_dur(max(0.0, now - started))}</code>"
-        + (f" · <code>{human_size(sz)}</code>" if sz > 0 else "")
-        for u, started, sz, _ in active_details
-    ]
-    text = (
-        "<b>Select a channel to clip</b>\n"
-        f"<blockquote>{chr(10).join(lines)}</blockquote>"
-    )
-    buttons: list[list[Any]] = [
-        [
-            Button.inline(f"60s · @{_short(u, 13)}", data=_cb(f"s60:{u}")),
-            Button.inline("Full clip", data=_cb(f"sn:{u}")),
-        ]
-        for u, *_ in active_details
-    ]
-    buttons.append(
-        [
-            Button.inline("↻ Refresh", data=_cb("sp")),
-            Button.inline("Menu", data=_cb("m")),
-        ]
-    )
-    return text, buttons
-
-
-def render_stop_picker(
-    active_details: Sequence[tuple[str, float, int, str]],
-    now: float,
-) -> tuple[str, list[list[Any]]]:
-    if not active_details:
-        text = (
-            "<b>Stop recording</b>\n"
-            "<blockquote>No active recordings right now</blockquote>"
-        )
-        return text, [[Button.inline("Menu", data=_cb("m"))]]
-
-    text = (
-        "<b>Select a channel to stop</b>\n"
-        "<i>Tap twice to confirm</i>"
-    )
-    buttons: list[list[Any]] = [
-        [
-            Button.inline(
-                f"Stop @{_short(u, 16)} ({fmt_dur(max(0.0, now - started))})",
-                data=_cb(f"stp:{u}"),
-            )
-        ]
-        for u, started, _sz, _ in active_details
-    ]
-    buttons.append([Button.inline("Menu", data=_cb("m"))])
     return text, buttons
 
 
