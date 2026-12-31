@@ -37,8 +37,6 @@ Requires `ffmpeg` and `ffprobe` in `PATH`.
 ./run_bg.sh
 ```
 
-Local runtime files (`asset/config.json`, `asset/watchlist.json`, `asset/cookies.txt`, `asset/state/`, `asset/recordings/`, `asset/logs/`) are not tracked in Git.
-
 ---
 
 ## Run Tests
