@@ -13,10 +13,12 @@ from core.config import THUMB_MAX_BYTES, THUMB_MAX_DIM
 from core.media import (
     detect_resolution_segments,
     drop_local,
+    extract_stream_part,
     finalize_recording,
     is_disk_full,
     make_collage,
     make_thumbnail,
+    plan_stream_split,
     probe_dims,
     probe_duration,
     probe_video_info,
@@ -155,6 +157,24 @@ class MediaIntegrationTests(unittest.TestCase):
             self.assertGreater(pw, 0)
             self.assertLessEqual(pw, 1080)
             self.assertLessEqual(ph, 1920)
+
+    def test_sequential_stream_split_one_part_at_a_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = str(Path(tmp) / "sample.mp4")
+            _gen_clip(src, size="320x240", duration=8)
+            limit = os.path.getsize(src) // 3
+            plan = plan_stream_split(src, limit)
+            segments = plan["segments"]
+            self.assertGreaterEqual(len(segments), 2)
+            total_dur = 0.0
+            for start, length, out in segments:
+                extract_stream_part(
+                    src, out, start, length, plan["codec"], limit
+                )
+                self.assertLessEqual(os.path.getsize(out), limit)
+                total_dur += probe_duration(out)
+                os.remove(out)
+            self.assertGreater(total_dur, 5.0)
 
     def test_disk_full_and_drop_local(self) -> None:
         self.assertTrue(is_disk_full(228))

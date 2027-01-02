@@ -9,19 +9,29 @@ from typing import Any, Callable, Optional
 
 from telethon import errors, functions, helpers, types
 
-from .config import ALBUM_MAX
+from .config import (
+    ALBUM_MAX,
+    MAX_FILE_PARTS,
+    MAX_UPLOAD_BYTES,
+    UPLOAD_PART_SIZE,
+)
 from .log import LOG
 from .media import (
     drop_local,
+    extract_stream_part,
+    finalize_stream,
+    has_disk_space,
     is_disk_full,
+    is_recorded_media,
     is_video_file,
     make_collage,
     make_thumbnail,
+    plan_stream_split,
     probe_video_info,
     split_video,
 )
 from .models import CapInfo, OutItem, Peer, RecordDone
-from .util import caption_html, file_exists, file_size, html_escape
+from .util import caption_html, file_exists, file_size, html_escape, human_size
 
 
 class TelegramUploader:
@@ -34,15 +44,20 @@ class TelegramUploader:
     async def upload_big_parallel(
         self,
         path: str,
-        part_size: int = 512 * 1024,
+        part_size: int = UPLOAD_PART_SIZE,
         workers: Optional[int] = None,
     ) -> types.InputFileBig:
         """Stream a >10 MB file with parallel 512 KB workers and per-part retries."""
         size = file_size(path)
         if size <= 0:
             raise ValueError(f"cannot upload empty file: {path}")
-        file_id = helpers.generate_random_long()
         part_count = (size + part_size - 1) // part_size
+        if part_count > MAX_FILE_PARTS:
+            raise ValueError(
+                f"{os.path.basename(path)} is {human_size(size)} "
+                f"({part_count} parts; Telegram max {MAX_FILE_PARTS}) — split it first"
+            )
+        file_id = helpers.generate_random_long()
         name = os.path.basename(path)
         indexes = itertools.count()
         n_workers = max(1, workers if workers is not None else self.workers)
@@ -89,7 +104,13 @@ class TelegramUploader:
 
     async def upload_with_retry(self, path: str) -> Any:
         last: Optional[BaseException] = None
-        big = file_size(path) > 10 * 1024 * 1024
+        size = file_size(path)
+        if size > MAX_UPLOAD_BYTES:
+            raise ValueError(
+                f"{os.path.basename(path)} is {human_size(size)} — "
+                f"Telegram max is {human_size(MAX_UPLOAD_BYTES)} per file"
+            )
+        big = size > 10 * 1024 * 1024
         for attempt in range(3):
             try:
                 if big:
@@ -245,6 +266,85 @@ class TelegramUploader:
             if thumb_path:
                 drop_local([thumb_path])
 
+    async def _deliver_stream_split(
+        self,
+        peer: Peer,
+        done: RecordDone,
+        src: str,
+        max_part_bytes: int,
+        delete_after_send: bool,
+    ) -> None:
+        """Deliver an oversize file one part at a time when disk space is low."""
+        if peer.input_peer() is None:
+            raise RuntimeError("no valid delivery chat")
+        plan = await asyncio.to_thread(plan_stream_split, src, max_part_bytes)
+        segments = plan["segments"]
+        total_parts = len(segments)
+        total_size = plan["size"]
+        total_dur = plan["duration"]
+        codec = plan["codec"]
+        LOG.info(
+            "@%s: low disk — splitting %s into %d sequential part(s)",
+            done.user,
+            os.path.basename(src),
+            total_parts,
+        )
+        for idx, (start, length, out) in enumerate(segments, start=1):
+            thumb = ""
+            preview = ""
+            try:
+                await asyncio.to_thread(
+                    extract_stream_part,
+                    src,
+                    out,
+                    start,
+                    length,
+                    codec,
+                    max_part_bytes,
+                )
+                vinfo = await asyncio.to_thread(probe_video_info, out)
+                thumb = await asyncio.to_thread(make_thumbnail, out)
+                items = [
+                    OutItem(
+                        path=out,
+                        dur=vinfo.duration,
+                        w=vinfo.width,
+                        h=vinfo.height,
+                        doc=False,
+                        thumb=thumb,
+                        part_index=idx,
+                    )
+                ]
+                if idx == 1:
+                    try:
+                        preview = await asyncio.to_thread(make_collage, out)
+                        if preview:
+                            items.append(OutItem(path=preview, photo=True))
+                    except Exception as exc:  # noqa: BLE001
+                        LOG.warning("@%s: preview collage failed: %s", done.user, exc)
+                        preview = ""
+                info = CapInfo(
+                    user=done.user,
+                    size=total_size,
+                    dur=total_dur,
+                    parts=total_parts,
+                    title=done.title,
+                )
+                await self.send_items(peer, items, info)
+                LOG.info(
+                    "@%s: sent low-disk part %d/%d",
+                    done.user,
+                    idx,
+                    total_parts,
+                )
+            finally:
+                drop_local([out, thumb, preview])
+        if delete_after_send:
+            drop_local([src])
+        LOG.info(
+            "@%s: low-disk delivery complete (%d part(s))", done.user, total_parts
+        )
+
     async def deliver_recording(
         self,
         done: RecordDone,
@@ -286,28 +386,69 @@ class TelegramUploader:
                 f"<b>[WARN] @{u_esc}</b> Recording stopped because the disk is full — sending the captured partial video",
             )
 
+        # Oversize files that cannot be duplicated (low disk) are delivered
+        # part-by-part because Telegram rejects files over 4000 MRTP parts.
+        handled: set[str] = set()
+        for src in list(existing_files):
+            if (
+                is_recorded_media(src)
+                and file_size(src) > max_part_bytes
+                and not has_disk_space(os.path.dirname(src) or ".", file_size(src))
+            ):
+                try:
+                    await self._deliver_stream_split(
+                        peer, done, src, max_part_bytes, delete_after_send
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("@%s: delivery failed: %s", done.user, exc)
+                    await say(
+                        peer,
+                        f"<b>[ERR]</b> Failed to upload video <b>@{u_esc}</b>\n"
+                        f"<blockquote>{html_escape(str(exc))}</blockquote>",
+                    )
+                    return
+                handled.add(src)
+        existing_files = [f for f in existing_files if f not in handled]
+        if not existing_files:
+            return
+
         # Split any oversize files into Telegram-sized parts.
         all_parts: list[str] = []
         created_parts: list[str] = []
         for src in existing_files:
-            if is_video_file(src):
+            target_src = src
+            if is_recorded_media(src) and not is_video_file(src):
+                try:
+                    remuxed = await asyncio.to_thread(finalize_stream, src)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning(
+                        "@%s: finalize_stream failed for %s: %s",
+                        done.user,
+                        os.path.basename(src),
+                        exc,
+                    )
+                    remuxed = src
+                if remuxed != src and file_exists(remuxed):
+                    created_parts.append(remuxed)
+                    target_src = remuxed
+            if is_recorded_media(target_src) and file_size(target_src) > max_part_bytes:
                 try:
                     parts = await asyncio.to_thread(
-                        split_video, src, max_part_bytes
+                        split_video, target_src, max_part_bytes
                     )
                 except Exception as exc:  # noqa: BLE001
                     LOG.warning(
                         "@%s: split failed for %s, sending whole file: %s",
                         done.user,
-                        os.path.basename(src),
+                        os.path.basename(target_src),
                         exc,
                     )
-                    parts = [src]
+                    parts = [target_src]
             else:
-                parts = [src]
+                parts = [target_src]
             for p in parts:
                 all_parts.append(p)
-                if p not in existing_files:
+                if p not in existing_files and p not in created_parts:
                     created_parts.append(p)
 
         total_size = sum(file_size(p) for p in all_parts)
@@ -371,9 +512,8 @@ class TelegramUploader:
             drop_local([*thumbs, preview, *created_parts])
             return
 
-        # Always remove thumbnails & preview; remove videos if delete_after_send.
-        drop_local([*thumbs, preview])
+        # Always remove thumbnails, preview, and intermediates; remove originals
+        # if delete_after_send.
+        drop_local([*thumbs, preview, *created_parts])
         if delete_after_send:
             drop_local([*done.files, *all_parts])
-        else:
-            drop_local(created_parts)

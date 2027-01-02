@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any, Iterable, Optional
 
-from .config import USER_RE
+from .config import MAX_PART_BYTES, USER_RE
 from .log import LOG
 
 _TIKTOK_URL_USER_RE = re.compile(
@@ -129,7 +129,7 @@ def progress_bar(pct: float, width: int = 10) -> str:
 
 
 def part_limit(mb: int) -> int:
-    return (mb << 20) if mb > 0 else (1900 << 20)
+    return min(mb << 20, MAX_PART_BYTES) if mb > 0 else MAX_PART_BYTES
 
 
 def caption(user: str, size: int, dur: float, part: int, parts: int) -> str:

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +13,8 @@ from pathlib import Path
 from telethon import errors, types
 
 from core.bot import App, parse_args
-from core.models import CapInfo, OutItem, Peer, Watchlist
+from core.config import MAX_UPLOAD_BYTES
+from core.models import CapInfo, OutItem, Peer, RecordDone, Watchlist
 from core.recorder import Recorder
 from core.tiktok import TikTokClient
 from core.uploader import TelegramUploader
@@ -115,6 +119,65 @@ class UploaderAndAuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(fake.parts), list(range(uploaded.parts)))
             self.assertEqual(sum(fake.parts.values()), size)
             self.assertTrue(fake.flooded_once)
+
+    async def test_oversize_file_rejected_before_upload(self) -> None:
+        class FakeClient:
+            async def upload_file(self, *_args, **_kwargs):
+                raise AssertionError("oversize file must not reach Telegram")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "too_big.bin"
+            with open(path, "wb") as handle:
+                handle.truncate(MAX_UPLOAD_BYTES + 1)
+            uploader = TelegramUploader(FakeClient())
+            with self.assertRaisesRegex(ValueError, "Telegram max"):
+                await uploader.upload_with_retry(str(path))
+
+    @unittest.skipIf(shutil.which("ffmpeg") is None, "ffmpeg required")
+    async def test_low_disk_stream_delivery_sends_one_part_at_a_time(self) -> None:
+        class CaptureUploader(TelegramUploader):
+            def __init__(self) -> None:
+                super().__init__(None)
+                self.sent: list[tuple[list[OutItem], CapInfo]] = []
+
+            async def send_items(self, _peer, items, info) -> None:
+                self.sent.append((list(items), info))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "long.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15",
+                    "-f", "lavfi", "-i", "sine=frequency=440",
+                    "-t", "6", "-c:v", "libx264", "-g", "15",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+                    "-f", "mp4", str(src),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            limit = int(os.path.getsize(src) * 0.9)
+            peer = Peer("user", 1, 99)
+            done = RecordDone(
+                user="alice",
+                peer=peer,
+                files=[str(src)],
+                dur=6.0,
+                error=None,
+                stopped=True,
+            )
+            uploader = CaptureUploader()
+            await uploader._deliver_stream_split(
+                peer, done, str(src), limit, True
+            )
+            self.assertGreaterEqual(len(uploader.sent), 2)
+            parts = [items[0].part_index for items, _ in uploader.sent]
+            self.assertEqual(parts, list(range(1, len(uploader.sent) + 1)))
+            for _items, info in uploader.sent:
+                self.assertEqual(info.parts, len(uploader.sent))
+            self.assertFalse(src.exists())
+            self.assertEqual(list(Path(tmp).glob("long.stream*.mp4")), [])
 
     async def test_send_items_attaches_uploaded_thumbnail(self) -> None:
         sent_payloads: list[tuple[object, object]] = []

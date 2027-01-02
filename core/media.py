@@ -53,6 +53,11 @@ def is_video_file(path: str) -> bool:
     return ext_of(path) in (".mp4", ".mov", ".m4v")
 
 
+def is_recorded_media(path: str) -> bool:
+    """Playable video containers plus raw recorder streams (.ts/.flv)."""
+    return ext_of(path) in (".mp4", ".mov", ".m4v", ".ts", ".flv")
+
+
 def has_disk_space(directory: str, needed_bytes: int) -> bool:
     try:
         free = shutil.disk_usage(directory or ".").free
@@ -624,6 +629,104 @@ def finalize_recording(src: str, res_change_mode: str = "auto") -> list[str]:
 # ---------------------------------------------------------------------------
 # Video splitting (disk-safe, faststart + hvc1 preserved)
 # ---------------------------------------------------------------------------
+
+
+def plan_stream_split(
+    src: str, max_bytes: int
+) -> dict:
+    """Plan an oversize video split into sequential MP4 parts that fit free disk.
+
+    Unlike split_video(), parts are extracted one at a time so a recording can be
+    delivered even when there is not enough space to duplicate the whole file.
+    """
+    st = os.stat(src)
+    if st.st_size <= 0:
+        raise ValueError(f"empty file: {src}")
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg not found in PATH")
+    dur = probe_duration(src)
+    if dur <= 0:
+        raise ValueError("need ffprobe duration to split")
+    directory = os.path.dirname(src) or "."
+    free = shutil.disk_usage(directory).free
+    usable = free - MIN_FREE_BYTES
+    target = min(max_bytes * 0.8, usable * 0.75)
+    min_target = max(1024, min(64 * 1024, max_bytes * 0.1))
+    if target < min_target:
+        raise RuntimeError(
+            f"insufficient disk space to split video ({free >> 20} MB free)"
+        )
+    total = max(2, math.ceil(st.st_size / target))
+    seg = dur / total
+    base = os.path.splitext(os.path.basename(src))[0]
+    stale_glob = os.path.join(
+        glob.escape(directory), glob.escape(base) + ".stream[0-9][0-9][0-9].mp4"
+    )
+    drop_local(glob.glob(stale_glob))
+    segments = []
+    for idx in range(total):
+        start = idx * seg
+        length = dur - start if idx == total - 1 else seg
+        out = os.path.join(directory, f"{base}.stream{idx + 1:03d}.mp4")
+        segments.append((start, length, out))
+    return {
+        "duration": dur,
+        "size": st.st_size,
+        "codec": probe_video_codec(src),
+        "segments": segments,
+    }
+
+
+def extract_stream_part(
+    src: str,
+    out: str,
+    start: float,
+    length: float,
+    codec: str = "",
+    max_bytes: int = 0,
+    timeout: int = 1200,
+) -> str:
+    """Extract one lossless stream-copy part from src into out."""
+    tmp = out + ".finishing"
+    args = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        src,
+        "-t",
+        f"{length:.3f}",
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
+    ]
+    if codec == "hevc":
+        args += ["-tag:v", "hvc1"]
+    args += ["-f", "mp4", tmp]
+    try:
+        ffmpeg_run(args, timeout=timeout)
+        if not file_exists(tmp) or file_size(tmp) == 0:
+            raise RuntimeError(f"ffmpeg produced empty part for {os.path.basename(src)}")
+        if max_bytes and file_size(tmp) > max_bytes:
+            raise ValueError(
+                f"extracted part is {human_size(file_size(tmp))}, "
+                f"over {human_size(max_bytes)} limit"
+            )
+        os.replace(tmp, out)
+        return out
+    except Exception:
+        drop_local([tmp])
+        raise
 
 
 def split_video(src: str, max_bytes: int, depth: int = 0) -> list[str]:

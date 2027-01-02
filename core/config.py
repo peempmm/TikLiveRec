@@ -37,6 +37,10 @@ LIVE_HEADERS: dict[str, str] = {
 # Media & Telegram limits.
 ALBUM_MAX = 10
 MIN_FREE_BYTES = 100 * 1024 * 1024  # 100 MiB safety floor
+UPLOAD_PART_SIZE = 512 * 1024
+MAX_FILE_PARTS = 4000
+MAX_UPLOAD_BYTES = UPLOAD_PART_SIZE * MAX_FILE_PARTS
+MAX_PART_BYTES = 1900 << 20
 THUMB_MAX_DIM = 320
 THUMB_MAX_BYTES = 195 * 1024  # Telegram thumbnail limit is 200 KB
 COLLAGE_CELL_SCALE = (
@@ -99,7 +103,7 @@ class Settings:
     cookies: str = ""
     poll_interval: int = 180
     poll_delay: float = 2.0
-    max_part_bytes: int = 1900 << 20
+    max_part_bytes: int = MAX_PART_BYTES
     delete_after_send: bool = DELETE_AFTER_SEND
     # How to handle mid-stream resolution / aspect-ratio changes (e.g. PK battles):
     #   "auto"     -> lossless split at resolution boundaries (re-encode if flickering)
