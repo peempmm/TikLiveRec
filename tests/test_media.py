@@ -13,15 +13,18 @@ from core.config import THUMB_MAX_BYTES, THUMB_MAX_DIM
 from core.media import (
     detect_resolution_segments,
     drop_local,
+    extract_flv_part,
     extract_stream_part,
     finalize_recording,
     is_disk_full,
     make_collage,
     make_thumbnail,
+    plan_flv_split,
     plan_stream_split,
     probe_dims,
     probe_duration,
     probe_video_info,
+    scan_flv_index,
     split_video,
 )
 
@@ -175,6 +178,53 @@ class MediaIntegrationTests(unittest.TestCase):
                 total_dur += probe_duration(out)
                 os.remove(out)
             self.assertGreater(total_dur, 5.0)
+
+    def test_flv_split_handles_timestamp_gap_and_keyframes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a = str(Path(tmp) / "a.flv")
+            b = str(Path(tmp) / "b.flv")
+            combined = str(Path(tmp) / "combined.flv")
+            _gen_clip(a, size="160x120", duration=4, fmt="flv")
+            _gen_clip(b, size="160x120", duration=4, fmt="flv")
+            first = Path(a).read_bytes()
+            second = Path(b).read_bytes()
+            out = bytearray(first)
+            off = 13
+            while off + 11 <= len(second):
+                hdr = second[off : off + 11]
+                typ = hdr[0] & 0x1F
+                dsz = int.from_bytes(hdr[1:4], "big")
+                ts = int.from_bytes(hdr[4:7], "big") | (hdr[7] << 24)
+                total = 11 + dsz + 4
+                if off + total > len(second):
+                    break
+                if typ != 18:
+                    shifted = ts + 30000
+                    hh = bytearray(hdr)
+                    hh[4] = (shifted >> 16) & 0xFF
+                    hh[5] = (shifted >> 8) & 0xFF
+                    hh[6] = shifted & 0xFF
+                    hh[7] = (shifted >> 24) & 0xFF
+                    out += hh + second[off + 11 : off + total]
+                off += total
+            Path(combined).write_bytes(out)
+
+            idx = scan_flv_index(combined)
+            self.assertEqual(len(idx["breaks"]), 1)
+            self.assertAlmostEqual(idx["duration_ms"] / 1000.0, 8.0, delta=1.0)
+            limit = int(os.path.getsize(combined) * 0.55)
+            plan = plan_flv_split(combined, limit)
+            self.assertGreaterEqual(len(plan["parts"]), 3)
+            total_dur = 0.0
+            for i, part in enumerate(plan["parts"]):
+                out_path = str(Path(tmp) / f"part{i}.mp4")
+                extract_flv_part(combined, out_path, part, plan["codec"], limit)
+                self.assertLessEqual(os.path.getsize(out_path), limit)
+                info = probe_video_info(out_path)
+                self.assertLess(info.duration, 15)
+                total_dur += info.duration
+            self.assertAlmostEqual(total_dur, 8.0, delta=1.5)
+            self.assertEqual(list(Path(tmp).glob("*.finishing")), [])
 
     def test_disk_full_and_drop_local(self) -> None:
         self.assertTrue(is_disk_full(228))

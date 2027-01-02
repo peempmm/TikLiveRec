@@ -729,6 +729,324 @@ def extract_stream_part(
         raise
 
 
+FLV_GAP_MS = 10_000
+
+
+def scan_flv_index(src: str) -> dict:
+    """Collect video keyframe byte offsets and timestamp-gap boundaries in an FLV."""
+    size = os.path.getsize(src)
+    with open(src, "rb", buffering=0) as f:
+        head = f.read(13)
+        if len(head) < 13 or head[:3] != b"FLV":
+            raise ValueError(f"not an FLV file: {os.path.basename(src)}")
+        off = 13
+        keyframes: list[tuple[int, int]] = []
+        breaks: list[int] = []
+        vseq: list[tuple[int, int]] = []
+        aseq: list[tuple[int, int]] = []
+        last_v: Optional[int] = None
+        seg_start: Optional[int] = None
+        content_ms = 0
+        pending_break = False
+        while off + 11 <= size:
+            f.seek(off)
+            h = f.read(11)
+            if len(h) < 11:
+                break
+            dtype = h[0] & 0x1F
+            dsz = (h[1] << 16) | (h[2] << 8) | h[3]
+            ts = (h[4] << 16) | (h[5] << 8) | h[6] | (h[7] << 24)
+            total = 11 + dsz + 4
+            if off + total > size:
+                break
+            if dtype in (8, 9) and dsz >= 2:
+                f.seek(off + 11)
+                d = f.read(2)
+                if len(d) == 2:
+                    if dtype == 9:
+                        if last_v is not None:
+                            delta = ts - last_v
+                            if delta < 0 or delta > FLV_GAP_MS:
+                                pending_break = True
+                                if seg_start is not None:
+                                    content_ms += max(0, last_v - seg_start)
+                                seg_start = ts
+                        else:
+                            seg_start = ts
+                        last_v = ts
+                        frame = d[0] >> 4
+                        pkt = d[1]
+                        if frame == 1 and pkt == 0:
+                            vseq.append((off, total))
+                        elif frame == 1 and pkt == 1:
+                            if pending_break and keyframes:
+                                if not breaks or breaks[-1] != len(keyframes):
+                                    breaks.append(len(keyframes))
+                            pending_break = False
+                            keyframes.append((ts, off))
+                    elif (d[0] >> 4) == 10 and d[1] == 0:
+                        aseq.append((off, total))
+            off += total
+    if not keyframes:
+        raise ValueError(f"no video keyframes found in {os.path.basename(src)}")
+    if last_v is not None and seg_start is not None:
+        content_ms += max(0, last_v - seg_start)
+    return {
+        "size": size,
+        "duration_ms": content_ms,
+        "keyframes": keyframes,
+        "breaks": breaks,
+        "vseq": vseq,
+        "aseq": aseq,
+    }
+
+
+def _flv_latest_before(tags: list[tuple[int, int]], off: int) -> Optional[tuple[int, int]]:
+    found = None
+    for item in tags:
+        if item[0] < off:
+            found = item
+        else:
+            break
+    return found
+
+
+def plan_flv_split(
+    src: str, max_bytes: int, start_ms: Optional[int] = None
+) -> dict:
+    """Plan byte-exact, keyframe-aligned FLV parts that avoid timestamp gaps."""
+    idx = scan_flv_index(src)
+    directory = os.path.dirname(src) or "."
+    free = shutil.disk_usage(directory).free
+    usable = free - MIN_FREE_BYTES
+    target = min(int(max_bytes * 0.9), int(usable * 0.85))
+    min_target = max(1024, min(64 * 1024, max_bytes * 0.1))
+    if target < min_target:
+        raise RuntimeError(
+            f"insufficient disk space to split video ({free >> 20} MB free)"
+        )
+    keyframes = idx["keyframes"]
+    bounds = [0] + idx["breaks"] + [len(keyframes)]
+    segments: list[tuple[list[tuple[int, int]], int]] = []
+    for i in range(len(bounds) - 1):
+        kfs = keyframes[bounds[i] : bounds[i + 1]]
+        end_off = keyframes[bounds[i + 1]][1] if i + 1 < len(bounds) - 1 else idx["size"]
+        segments.append((kfs, end_off))
+
+    if start_ms is not None:
+        first_seg = next(
+            (i for i, (kfs, _end) in enumerate(segments) if kfs[-1][0] >= start_ms),
+            len(segments) - 1,
+        )
+        segments = segments[first_seg:]
+        kfs, end_off = segments[0]
+        pos = 0
+        for j, (ts, _off) in enumerate(kfs):
+            if ts <= start_ms:
+                pos = j
+            else:
+                break
+        segments[0] = (kfs[pos:], end_off)
+
+    parts: list[dict] = []
+    for kfs, end_off in segments:
+        if not kfs:
+            continue
+        total = end_off - kfs[0][1]
+        count = max(1, math.ceil(total / target))
+        if count > len(kfs):
+            raise RuntimeError(
+                f"{os.path.basename(src)}: only {len(kfs)} keyframe(s) for {count} "
+                f"part(s) over {human_size(total)}"
+            )
+        prev_i = 0
+        for part_i in range(count):
+            if part_i == count - 1:
+                cut_i = len(kfs)
+            else:
+                desired = kfs[0][1] + total * (part_i + 1) / count
+                remaining = count - part_i - 1
+                max_cut = len(kfs) - remaining
+                cut_i = min(
+                    range(prev_i + 1, max_cut + 1),
+                    key=lambda i: abs((kfs[i][1] if i < len(kfs) else end_off) - desired),
+                )
+            start_off = kfs[prev_i][1]
+            end_off_part = kfs[cut_i][1] if cut_i < len(kfs) else end_off
+            if end_off_part - start_off > int(max_bytes * 0.98):
+                raise RuntimeError(
+                    f"FLV part exceeds size limit ({human_size(end_off_part - start_off)})"
+                )
+            prefix: list[tuple[int, int]] = []
+            vseq = _flv_latest_before(idx["vseq"], start_off)
+            if vseq:
+                prefix.append(vseq)
+            aseq = _flv_latest_before(idx["aseq"], start_off)
+            if aseq:
+                prefix.append(aseq)
+            parts.append(
+                {
+                    "start": start_off,
+                    "end": end_off_part,
+                    "base_ts_ms": kfs[prev_i][0],
+                    "prefix": prefix,
+                }
+            )
+            prev_i = cut_i
+
+    stale = os.path.join(
+        glob.escape(directory),
+        glob.escape(os.path.splitext(os.path.basename(src))[0]) + ".stream*",
+    )
+    drop_local(glob.glob(stale))
+    duration = idx["duration_ms"] / 1000.0
+    if duration <= 0:
+        duration = probe_duration(src)
+    return {
+        "duration": duration,
+        "size": idx["size"],
+        "codec": probe_video_codec(src),
+        "parts": parts,
+    }
+
+
+def _iter_flv_part(
+    src: str, part: dict, chunk_bytes: int = 2 * 1024 * 1024
+):
+    start = part["start"]
+    end = part["end"]
+    base = part["base_ts_ms"]
+    prefix = part["prefix"]
+    with open(src, "rb", buffering=0) as f:
+        f.seek(0)
+        yield f.read(13)
+        for off, total in prefix:
+            f.seek(off)
+            raw = bytearray(f.read(total))
+            if len(raw) != total:
+                raise RuntimeError("truncated FLV sequence header")
+            raw[4:8] = b"\x00\x00\x00\x00"
+            yield bytes(raw)
+        f.seek(start)
+        pos = start
+        buf = bytearray()
+        while pos + 11 <= end:
+            h = f.read(11)
+            if len(h) < 11:
+                break
+            dsz = (h[1] << 16) | (h[2] << 8) | h[3]
+            ts = (h[4] << 16) | (h[5] << 8) | h[6] | (h[7] << 24)
+            data = f.read(dsz)
+            prev = f.read(4)
+            if len(data) != dsz or len(prev) != 4:
+                break
+            rel = max(0, ts - base)
+            hh = bytearray(h)
+            hh[4] = (rel >> 16) & 0xFF
+            hh[5] = (rel >> 8) & 0xFF
+            hh[6] = rel & 0xFF
+            hh[7] = (rel >> 24) & 0xFF
+            buf += hh
+            buf += data
+            buf += prev
+            if len(buf) >= chunk_bytes:
+                yield bytes(buf)
+                buf.clear()
+            pos += 11 + dsz + 4
+        if buf:
+            yield bytes(buf)
+
+
+def extract_flv_part(
+    src: str,
+    out: str,
+    part: dict,
+    codec: str = "",
+    max_bytes: int = 0,
+    timeout: int = 1800,
+) -> str:
+    """Stream one keyframe-aligned FLV byte range into a faststart MP4."""
+    tmp = out + ".finishing"
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH")
+    args = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "flv",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
+    ]
+    if codec == "hevc":
+        args += ["-tag:v", "hvc1"]
+    args += ["-f", "mp4", tmp]
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    stderr = b""
+    try:
+        assert proc.stdin is not None and proc.stderr is not None
+        for chunk in _iter_flv_part(src, part):
+            proc.stdin.write(chunk)
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise RuntimeError("ffmpeg FLV split timed out") from None
+        stderr = proc.stderr.read()
+    except BrokenPipeError:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stderr = proc.stderr.read()
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        drop_local([tmp])
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stderr):
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+    if proc.returncode != 0:
+        drop_local([tmp])
+        tail = stderr.decode("utf-8", "replace").strip()[-300:]
+        raise RuntimeError(f"ffmpeg FLV split failed: {tail}")
+    if not file_exists(tmp) or file_size(tmp) == 0:
+        drop_local([tmp])
+        raise RuntimeError(f"ffmpeg produced empty part for {os.path.basename(src)}")
+    if max_bytes and file_size(tmp) > max_bytes:
+        drop_local([tmp])
+        raise ValueError(
+            f"extracted part is {human_size(file_size(tmp))}, "
+            f"over {human_size(max_bytes)} limit"
+        )
+    os.replace(tmp, out)
+    return out
+
+
 def split_video(src: str, max_bytes: int, depth: int = 0) -> list[str]:
     """Split an oversize MP4 into Telegram-sized parts with faststart + hvc1."""
     st = os.stat(src)

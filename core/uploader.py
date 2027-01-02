@@ -18,6 +18,7 @@ from .config import (
 from .log import LOG
 from .media import (
     drop_local,
+    extract_flv_part,
     extract_stream_part,
     finalize_stream,
     has_disk_space,
@@ -26,6 +27,7 @@ from .media import (
     is_video_file,
     make_collage,
     make_thumbnail,
+    plan_flv_split,
     plan_stream_split,
     probe_video_info,
     split_video,
@@ -277,31 +279,50 @@ class TelegramUploader:
         """Deliver an oversize file one part at a time when disk space is low."""
         if peer.input_peer() is None:
             raise RuntimeError("no valid delivery chat")
-        plan = await asyncio.to_thread(plan_stream_split, src, max_part_bytes)
-        segments = plan["segments"]
-        total_parts = len(segments)
+        is_flv = src.lower().endswith(".flv")
+        if is_flv:
+            plan = await asyncio.to_thread(plan_flv_split, src, max_part_bytes)
+            file_parts = plan["parts"]
+        else:
+            plan = await asyncio.to_thread(plan_stream_split, src, max_part_bytes)
+            file_parts = plan["segments"]
+        total_parts = len(file_parts)
         total_size = plan["size"]
         total_dur = plan["duration"]
         codec = plan["codec"]
+        base = os.path.splitext(os.path.basename(src))[0]
+        directory = os.path.dirname(src) or "."
         LOG.info(
             "@%s: low disk — splitting %s into %d sequential part(s)",
             done.user,
             os.path.basename(src),
             total_parts,
         )
-        for idx, (start, length, out) in enumerate(segments, start=1):
+        for idx in range(1, total_parts + 1):
+            out = os.path.join(directory, f"{base}.stream{idx:03d}.mp4")
             thumb = ""
             preview = ""
             try:
-                await asyncio.to_thread(
-                    extract_stream_part,
-                    src,
-                    out,
-                    start,
-                    length,
-                    codec,
-                    max_part_bytes,
-                )
+                if is_flv:
+                    await asyncio.to_thread(
+                        extract_flv_part,
+                        src,
+                        out,
+                        file_parts[idx - 1],
+                        codec,
+                        max_part_bytes,
+                    )
+                else:
+                    start, length, _planned = file_parts[idx - 1]
+                    await asyncio.to_thread(
+                        extract_stream_part,
+                        src,
+                        out,
+                        start,
+                        length,
+                        codec,
+                        max_part_bytes,
+                    )
                 vinfo = await asyncio.to_thread(probe_video_info, out)
                 thumb = await asyncio.to_thread(make_thumbnail, out)
                 items = [
@@ -417,7 +438,11 @@ class TelegramUploader:
         created_parts: list[str] = []
         for src in existing_files:
             target_src = src
-            if is_recorded_media(src) and not is_video_file(src):
+            if (
+                is_recorded_media(src)
+                and not is_video_file(src)
+                and file_size(src) <= max_part_bytes
+            ):
                 try:
                     remuxed = await asyncio.to_thread(finalize_stream, src)
                 except Exception as exc:  # noqa: BLE001
@@ -438,12 +463,28 @@ class TelegramUploader:
                     )
                 except Exception as exc:  # noqa: BLE001
                     LOG.warning(
-                        "@%s: split failed for %s, sending whole file: %s",
+                        "@%s: split failed for %s; trying sequential delivery: %s",
                         done.user,
                         os.path.basename(target_src),
                         exc,
                     )
-                    parts = [target_src]
+                    drop_local([p for p in created_parts if p != target_src])
+                    try:
+                        await self._deliver_stream_split(
+                            peer, done, target_src, max_part_bytes, delete_after_send
+                        )
+                        if target_src != src and delete_after_send:
+                            drop_local([src])
+                        elif target_src != src:
+                            drop_local([target_src])
+                    except Exception as exc2:  # noqa: BLE001
+                        LOG.warning("@%s: delivery failed: %s", done.user, exc2)
+                        await say(
+                            peer,
+                            f"<b>[ERR]</b> Failed to upload video <b>@{u_esc}</b>\n"
+                            f"<blockquote>{html_escape(str(exc2))}</blockquote>",
+                        )
+                    return
             else:
                 parts = [target_src]
             for p in parts:
